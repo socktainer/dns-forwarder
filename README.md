@@ -2,7 +2,7 @@
 
 A minimal, static UDP DNS proxy for [Socktainer](https://github.com/socktainer/socktainer) — the Docker-compatible API shim for [Apple Container](https://github.com/apple/container) on macOS Apple Silicon.
 
-Written in Rust with zero external runtime dependencies, target is to run inside an Apple Container Linux vm (arm64).
+Written in Rust with zero external runtime dependencies, target is to run inside an Apple Container Linux vm (arm64, or amd64 on Intel Macs).
 
 ## Context
 
@@ -29,10 +29,10 @@ The forwarder is configured at container start via a single environment variable
 
 | Property | Value |
 |---|---|
-| CPU | ARM64 (Apple Silicon — M1/M2/M3/M4) |
-| Runs inside | Linux VM (Apple Container, arm64) |
-| Binary format | ELF 64-bit ARM aarch64, statically linked (musl libc) |
-| Built from | macOS via Docker or Podman (`make build`), or natively on Linux arm64 (CI) |
+| CPU | ARM64 (Apple Silicon — M1/M2/M3/M4), or x86-64 (Intel Macs) |
+| Runs inside | Linux VM (Apple Container, arm64 or amd64) |
+| Binary format | ELF 64-bit, aarch64 or x86-64, statically linked (musl libc) |
+| Built from | macOS via Docker or Podman (`make build`), or natively on Linux arm64 and amd64 (CI) |
 
 The binary is `FROM scratch` — no base OS, no shell, no package manager. It runs directly as PID 1 in its container.
 
@@ -102,10 +102,11 @@ make test
 # Run benchmarks (native macOS — no Docker needed)
 make bench
 
-# Build the Linux arm64 OCI image (requires a container engine)
+# Build the Linux arm64 OCI image (requires a container engine); PLATFORM=linux/amd64 for amd64
 make build
 
-# Export as gzipped OCI tarball
+# Export as gzipped OCI tarball: an image index for linux/arm64 and linux/amd64
+# (the platform that is not the host's needs emulation)
 make tarball
 
 # Use a different engine (default is docker)
@@ -119,12 +120,12 @@ make tarball ENGINE=container
 |---|---|---|
 | `make test` / `cargo test` | macOS (native) | No |
 | `make bench` / `cargo bench` | macOS (native) | No |
-| `make build` | Linux arm64 inside the engine | **Yes** (docker/podman/container) |
-| `make tarball` | Linux arm64 inside the engine | **Yes** (docker/podman/container) |
+| `make build` | Linux `$(PLATFORM)` inside the engine | **Yes** (docker/podman/container) |
+| `make tarball` | Linux arm64 and amd64 inside the engine | **Yes** (docker or podman/buildah) |
 
 `cargo build` without an explicit `--target` compiles a native macOS binary — useful for IDE tooling and fast iteration, but the macOS binary cannot run inside Apple Container VMs.
 
-The `.cargo/config.toml` sets `musl-gcc` as the linker for `aarch64-unknown-linux-musl`. This config is **only active on Linux** (CI). On macOS, it is silently ignored for any build that does not explicitly pass `--target aarch64-unknown-linux-musl` — which you should not do on macOS directly; use `make build` instead.
+The `.cargo/config.toml` sets `musl-gcc` as the linker for `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl`. This config is **only active on Linux** (CI). On macOS, it is silently ignored for any build that does not explicitly pass one of those targets — which you should not do on macOS directly; use `make build` instead.
 
 ## Testing
 
@@ -143,14 +144,14 @@ make bench        # criterion benchmark: loopback latency and throughput
 
 ## CI
 
-Two workflows run on **GitHub Actions arm64 runners** (`ubuntu-24.04-arm`) — no QEMU emulation, no Docker daemon required.
+Two workflows run on **native GitHub Actions runners per architecture** (`ubuntu-24.04-arm` and `ubuntu-24.04`) — no QEMU emulation, no Docker daemon required.
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | Push / PR | `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, musl release build |
-| [`release.yml`](.github/workflows/release.yml) | Manual dispatch (version input) | Compiles the static binary, builds the OCI image with `buildah`, publishes the SwiftPM package + image to the `swiftpm` branch, tags `vX.Y.Z`, and attaches `socktainer-dns.tar.gz` to a GitHub Release |
+| [`ci.yml`](.github/workflows/ci.yml) | Push / PR | `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, musl release build, on arm64 and amd64 |
+| [`release.yml`](.github/workflows/release.yml) | Manual dispatch (version input) | Compiles the static binary on each architecture, builds an OCI image index (linux/arm64 + linux/amd64) with `buildah`, publishes the SwiftPM package + image to the `swiftpm` branch, tags `vX.Y.Z`, and attaches `socktainer-dns.tar.gz` to a GitHub Release |
 
-CI uses `buildah` (daemonless, explicitly installed in each job) rather than `docker build`. This avoids needing a Docker daemon or privileged container, and compiles natively on arm64 Linux rather than under QEMU emulation.
+CI uses `buildah` (daemonless, explicitly installed in each job) rather than `docker build`. This avoids needing a Docker daemon or privileged container, and compiles natively on each architecture rather than under QEMU emulation.
 
 > **Note:** The CI workflows are wired but unverified until the first push/tag. The `musl-tools` and `buildah` packages are explicitly installed in each job rather than assumed pre-installed.
 

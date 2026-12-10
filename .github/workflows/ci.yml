@@ -10,7 +10,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04-arm
+    # One native runner per architecture the image ships for.
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -41,7 +49,7 @@ jobs:
         run: cargo test
 
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y musl-tools buildah
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build release binary (verify it compiles for target)
-        run: cargo build --release --bin dns-forwarder --target aarch64-unknown-linux-musl
+        run: cargo build --release --bin dns-forwarder --target ${{ matrix.target }}

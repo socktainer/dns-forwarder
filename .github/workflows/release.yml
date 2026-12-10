@@ -26,31 +26,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    # Native arm64 runner — no QEMU emulation, no Docker daemon required.
-    runs-on: ubuntu-24.04-arm
+  binary:
+    # One native runner per architecture: no QEMU emulation, no cross linker.
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          # Need the token persisted to push the swiftpm branch + tag.
-          persist-credentials: true
-          fetch-depth: 0
-
-      - name: Validate version
-        # Pass the input through env (never interpolate ${{ }} directly into the
-        # shell) to avoid template injection from a crafted version string.
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
-            || { echo "version '$VERSION' must be semver (e.g. 1.2.3)"; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
-            echo "tag v$VERSION already exists"; exit 1
-          fi
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        # Reads rust-toolchain.toml — installs the pinned stable + musl target.
+        # Reads rust-toolchain.toml — installs the pinned stable + musl targets.
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Cache Cargo dependencies
@@ -69,30 +64,75 @@ jobs:
 
       - name: Install build dependencies
         # musl-tools: provides musl-gcc for static linking (.cargo/config.toml sets it as linker).
-        # buildah: explicit install — availability on arm64 runners is not guaranteed.
-        run: sudo apt-get update && sudo apt-get install -y musl-tools buildah
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build static binary
-        run: cargo build --release --bin dns-forwarder --target aarch64-unknown-linux-musl
+        run: cargo build --release --bin dns-forwarder --target ${{ matrix.target }}
 
       - name: Verify binary
         run: |
-          file target/aarch64-unknown-linux-musl/release/dns-forwarder
-          ls -lh target/aarch64-unknown-linux-musl/release/dns-forwarder
+          file target/${{ matrix.target }}/release/dns-forwarder
+          ls -lh target/${{ matrix.target }}/release/dns-forwarder
 
-      - name: Build OCI image with buildah
-        # FROM scratch + single binary = minimal image, no Docker daemon needed.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dns-forwarder-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/dns-forwarder
+          if-no-files-found: error
+
+  release:
+    needs: binary
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # Need the token persisted to push the swiftpm branch + tag.
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Validate version
+        # Pass the input through env (never interpolate ${{ }} directly into the
+        # shell) to avoid template injection from a crafted version string.
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          ctr=$(buildah from scratch)
-          buildah add "$ctr" target/aarch64-unknown-linux-musl/release/dns-forwarder /dns-forwarder
-          buildah config --entrypoint '["/dns-forwarder"]' "$ctr"
-          buildah config --arch arm64 --os linux "$ctr"
-          buildah commit "$ctr" socktainer-dns:embedded
-          buildah rm "$ctr"
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+            || { echo "version '$VERSION' must be semver (e.g. 1.2.3 or 1.2.3-rc.1)"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "tag v$VERSION already exists"; exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dns-forwarder-*
+          path: bin
+
+      - name: Install build dependencies
+        # buildah: explicit install — availability on arm64 runners is not guaranteed.
+        run: sudo apt-get update && sudo apt-get install -y buildah
+
+      - name: Build OCI image index with buildah
+        # FROM scratch + single binary per platform, gathered in one manifest list so
+        # each host pulls its own architecture. No Docker daemon needed.
+        run: |
+          set -euo pipefail
+          buildah manifest create socktainer-dns:embedded
+          for arch in arm64 amd64; do
+            chmod +x "bin/dns-forwarder-$arch/dns-forwarder"
+            ctr=$(buildah from --arch "$arch" scratch)
+            buildah add "$ctr" "bin/dns-forwarder-$arch/dns-forwarder" /dns-forwarder
+            buildah config --entrypoint '["/dns-forwarder"]' "$ctr"
+            buildah config --arch "$arch" --os linux "$ctr"
+            img=$(buildah commit "$ctr" "socktainer-dns:$arch")
+            buildah rm "$ctr"
+            buildah manifest add --arch "$arch" --os linux socktainer-dns:embedded "$img"
+          done
+          buildah manifest inspect socktainer-dns:embedded
 
       - name: Export OCI tarball
         run: |
-          buildah push socktainer-dns:embedded oci-archive:socktainer-dns.tar
+          buildah manifest push --all socktainer-dns:embedded oci-archive:socktainer-dns.tar:socktainer-dns:embedded
           gzip -f socktainer-dns.tar
           echo "SIZE=$(wc -c < socktainer-dns.tar.gz | tr -d ' ')" >> "$GITHUB_ENV"
           echo "Tarball: $(ls -lh socktainer-dns.tar.gz)"
@@ -149,13 +189,13 @@ jobs:
           tag_name: v${{ inputs.version }}
           files: socktainer-dns.tar.gz
           body: |
-            OCI image tarball for `socktainer-dns:embedded` (linux/arm64, static Rust binary via musl).
+            OCI image tarball for `socktainer-dns:embedded` (an image index for linux/arm64 and linux/amd64, static Rust binary via musl).
 
             **Tarball size:** ${{ env.SIZE }} bytes
             **Runtime:** ~1-2 MB RAM, no external dependencies
 
             **Consume as a SwiftPM package** (recommended):
             ```swift
-            .package(url: "https://github.com/socktainer/dns-forwarder.git", exact: "${{ inputs.version }}")
+            .package(url: "https://github.com/${{ github.repository }}.git", exact: "${{ inputs.version }}")
             ```
             Or fetch this OCI tarball asset directly.
